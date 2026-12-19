@@ -702,6 +702,20 @@ impl Energizer {
     }
 }
 
+/// The value of the `active` block property: the block shows active only while its
+/// network is online and the last tick covered the usage. An offline network's node
+/// is inactive whatever the payload remembers.
+pub fn active_property(active: bool, online: bool) -> &'static str {
+    if active && online { "true" } else { "false" }
+}
+
+/// Whether the `active` property must be written: only when the block shows another
+/// value than the wanted one. The block is the record, not the payload - a write every
+/// tick would be noise, and a remembered value misses a property forced false offline.
+pub fn property_stale(shown: Option<&str>, wanted: &str) -> bool {
+    shown != Some(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -998,6 +1012,27 @@ mod tests {
         assert_eq!(draw.from_buffer, 0);
         assert!(energizer.active());
         assert_eq!(energizer.buffer(), ENERGIZER_BUFFER);
+    }
+
+    #[test]
+    fn the_active_property_is_online_and_covered() {
+        assert_eq!(active_property(true, true), "true");
+        // An offline network's block is inactive whatever the last tick covered.
+        assert_eq!(active_property(true, false), "false");
+        assert_eq!(active_property(false, true), "false");
+        assert_eq!(active_property(false, false), "false");
+    }
+
+    #[test]
+    fn a_property_is_written_only_when_it_differs() {
+        assert!(!property_stale(Some("true"), "true"));
+        assert!(!property_stale(Some("false"), "false"));
+        // The offline break leaves the block false while the payload keeps
+        // active: the restored tick must write it back.
+        assert!(property_stale(Some("false"), "true"));
+        assert!(property_stale(Some("true"), "false"));
+        // A property the block does not report is written.
+        assert!(property_stale(None, "false"));
     }
 
     #[test]

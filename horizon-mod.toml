@@ -1,6 +1,6 @@
 id = "refinedtypes"
 name = "Refined Types"
-version = "0.1.5"
+version = "0.1.8"
 description = """An add-on for Refined Storage that stores what Refined Storage does not: FE, Source and
 Souls. Storage blocks add their tier's capacity to the network, storage disks carry their amount in
 the item and live in the network's disk drives, and the Network Energizer keeps the network supplied
@@ -27,5 +27,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

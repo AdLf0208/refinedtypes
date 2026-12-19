@@ -513,7 +513,13 @@ const ENERGY_COLOR: u32 = 0xFF5AD35A;
 /// `getCapacity`'s own comment says it is because it cannot find the disks' capacity; this
 /// port can, so the bar is a gauge). A capacity below the amount shown is raised to it, so
 /// a network powered by the buffer alone still draws a full bar.
-fn menu_readout(energizer: &Energizer, found: &[Found]) -> Vec<i32> {
+fn menu_readout(energizer: &Energizer, found: &[Found], online: bool) -> Vec<i32> {
+    if !online {
+        // Upstream's network node is inactive without a controller, and its menu
+        // getters answer 0 then: the buffer is a kick-start for an online network,
+        // not a readout on a dead one.
+        return runtime::menu_slots(0, 0);
+    }
     let holdings: Vec<Holding> = found.iter().map(|entry| entry.holding()).collect();
     let energy = runtime::totals(&holdings)[Family::Energy.index()];
     let stored = if energy.stored > 0 {
@@ -555,9 +561,6 @@ impl BlockEntityPart for NodePart {
         }
         let pos = event.pos;
         let mut energizer = load_energizer(&event.entity.nbt);
-        // The state the block showed before this tick, so the property is written when it
-        // changes (a write every tick would be noise).
-        let was_active = energizer.active();
         let net = network_at(host, pos);
         let online = net.online();
         let usage = if online { net.usage() } else { 0 };
@@ -573,16 +576,15 @@ impl BlockEntityPart for NodePart {
         }
         // The state is the payload's, so it survives a save and a reload.
         event.entity.nbt = save_energizer(&energizer);
-        if was_active != energizer.active() || !online {
-            host.set_block_property(
-                pos,
-                "active",
-                if energizer.active() && online {
-                    "true"
-                } else {
-                    "false"
-                },
-            );
+        // The property is the block's own state, read back and written only when it
+        // differs: a payload that still remembers "active" from before an offline break
+        // must not keep the block inactive after the controller returns.
+        let wanted = runtime::active_property(energizer.active(), online);
+        let shown = host
+            .level(host.dimension())
+            .and_then(|level| level.block_property(host, pos, "active"));
+        if runtime::property_stale(shown.as_deref(), wanted) {
+            host.set_block_property(pos, "active", wanted);
         }
         // The menu's readout, as the tick left it: the network's stored energy and the
         // capacity it is measured against. Upstream's `getStored` falls back to the
@@ -590,7 +592,7 @@ impl BlockEntityPart for NodePart {
         // capacity is the network's real one (upstream passes the stored amount, which is
         // the defect this port fixes). Written only when it changed: a write marks the
         // block entity changed, and a readout that did not move is not a change.
-        let readout = menu_readout(&energizer, &found);
+        let readout = menu_readout(&energizer, &found, online);
         if event.entity.data != readout {
             event.entity.data = readout;
         }
@@ -1005,6 +1007,18 @@ mod tests {
             compact,
             format!("{{\"data_slots\":{},\"slots\":1}}", runtime::MENU_SLOTS),
             "the declared menu type"
+        );
+    }
+
+    #[test]
+    fn an_offline_energizer_menu_reads_nothing_even_with_a_charged_buffer() {
+        // Upstream's network node is inactive without a controller, and its menu
+        // getters answer 0 then: the buffer is a kick-start for an online network,
+        // not a readout on a dead one.
+        let charged = Energizer::with_state(1_000, false);
+        assert_eq!(
+            menu_readout(&charged, &[], false),
+            vec![0; runtime::MENU_SLOTS]
         );
     }
 
