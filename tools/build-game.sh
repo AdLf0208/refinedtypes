@@ -4,7 +4,7 @@
 #   tools/build-game.sh            # build (or reuse) the exported game, print the exports
 #   eval "$(tools/build-game.sh)"  # the shape tools/e2e.sh reads
 #
-# Why not `ports/tools/launcher-game.sh build refinedtypes`: that wrapper passes **one**
+# Why not `ports/tools/gh-slice.sh prepare (hosted) refinedtypes`: that wrapper passes **one**
 # port directory, and this port cannot run without its parent (Refined Storage owns the
 # network, the controller and the disk drives). The launcher itself accepts "a folder of
 # them" (`Checking 2 mods`), so this script bundles two packages and then does what the
@@ -134,7 +134,7 @@ build() {
     [ -x "$LAUNCHER" ] || die "no launcher at $LAUNCHER; run: ports/tools/launcher-game.sh ensure" 2
     local tag
     tag=$(nightly_tag) || true
-    [ -n "$tag" ] || die "the launcher has no Nightly at $PIN; run: ports/tools/launcher-game.sh build <a port>" 5
+    [ -n "$tag" ] || die "the launcher has no Nightly at $PIN; run: ports/tools/gh-slice.sh prepare (hosted) <a port>" 5
     bundle
     say "native-build the two-package bundle against $tag"
     launcher native-build "$BUNDLE" --instance "$INSTANCE" --trust-native-code >&2 \

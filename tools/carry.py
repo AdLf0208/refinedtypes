@@ -24,10 +24,9 @@ What is carried, and from where:
   * `data/refinedtypes/recipe/**` — the jar's 109 recipes, converted to the 26.3 dialect: one
     bare id or one `#tag` per ingredient (the 1.21.1 `{"item": …}` / `{"tag": …}` object form is
     rejected at load), no `neoforge:conditions` (an unknown load condition drops the file) and
-    no `category`. Two recipes cannot load at this pin and are skipped with the reason printed:
+    no `category`. One recipe cannot load at this pin and is skipped with the reason printed:
     `part/64b_source_storage_part.json` names `ars_nouveau:magebloom_fiber` (Ars Nouveau is not
-    ported) and `network_energizer.json` names `refinedstorage:interface` (the parent does not
-    ship it). Every other ingredient is `minecraft:`, `refinedtypes:` or an id the parent port
+    ported). Every other ingredient is `minecraft:`, `refinedtypes:` or an id the parent port
     itself declares; `--check` cross-checks that against `../refinedstorage/data/`, so a parent
     rename fails here instead of silently dropping recipes in game.
   * `LICENSE` (the upstream MIT text) and `LICENSE-NOTICE.md` (provenance).

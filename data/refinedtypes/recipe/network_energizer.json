@@ -1,0 +1,15 @@
+{
+  "key": {
+    "C": "minecraft:copper_block",
+    "I": "refinedstorage:interface"
+  },
+  "pattern": [
+    "CCC",
+    "CIC",
+    "CCC"
+  ],
+  "result": {
+    "id": "refinedtypes:network_energizer"
+  },
+  "type": "minecraft:crafting_shaped"
+}

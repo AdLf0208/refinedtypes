@@ -331,6 +331,23 @@ pub fn restored(capacity: Capacity, asked: u64) -> u64 {
     Store::with_stored(capacity, asked).stored()
 }
 
+/// What a broken Network Energizer's own item carries: its buffer, when there is any left to
+/// give back, exactly as a storage block carries its amount.
+///
+/// The buffer is the energizer's storage (`EnergyStorageImpl(1000)`), so it rides the same
+/// rule: an empty buffer carries nothing (the drop is the plain item) and the whole is the
+/// bounded store's value. Upstream's `NetworkNodeBlockItem` carries no buffer; this is the
+/// port's storage-form symmetry, and the design is in `notes.md`.
+pub fn energizer_carried(buffer: u64) -> Option<u64> {
+    carried(Capacity::Bounded(ENERGIZER_BUFFER), buffer)
+}
+
+/// The buffer a placed energizer takes from its item, clamped to the 1,000 FE buffer: a
+/// payload a player doctored to more gives the buffer's size.
+pub fn energizer_restored(asked: u64) -> u64 {
+    restored(Capacity::Bounded(ENERGIZER_BUFFER), asked)
+}
+
 /// The number of 16-bit limbs one menu amount takes (a `u64` is 64 bits).
 pub const MENU_LIMBS: usize = 4;
 
@@ -702,6 +719,20 @@ impl Energizer {
     }
 }
 
+/// The value of the `active` block property: the block shows active only while its
+/// network is online and the last tick covered the usage. An offline network's node
+/// is inactive whatever the payload remembers.
+pub fn active_property(active: bool, online: bool) -> &'static str {
+    if active && online { "true" } else { "false" }
+}
+
+/// Whether the `active` property must be written: only when the block shows another
+/// value than the wanted one. The block is the record, not the payload - a write every
+/// tick would be noise, and a remembered value misses a property forced false offline.
+pub fn property_stale(shown: Option<&str>, wanted: &str) -> bool {
+    shown != Some(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1001,6 +1032,27 @@ mod tests {
     }
 
     #[test]
+    fn the_active_property_is_online_and_covered() {
+        assert_eq!(active_property(true, true), "true");
+        // An offline network's block is inactive whatever the last tick covered.
+        assert_eq!(active_property(true, false), "false");
+        assert_eq!(active_property(false, true), "false");
+        assert_eq!(active_property(false, false), "false");
+    }
+
+    #[test]
+    fn a_property_is_written_only_when_it_differs() {
+        assert!(!property_stale(Some("true"), "true"));
+        assert!(!property_stale(Some("false"), "false"));
+        // The offline break leaves the block false while the payload keeps
+        // active: the restored tick must write it back.
+        assert!(property_stale(Some("false"), "true"));
+        assert!(property_stale(Some("true"), "false"));
+        // A property the block does not report is written.
+        assert!(property_stale(None, "false"));
+    }
+
+    #[test]
     fn a_node_is_recognised_from_the_block_id() {
         assert_eq!(
             Node::from_block("refinedstorage:controller"),
@@ -1051,6 +1103,20 @@ mod tests {
         assert_eq!(carried(infinite.capacity(), 0), None);
         // A creative store is always full, so its item names that, never 0.
         assert_eq!(carried(Capacity::Creative, 0), Some(CREATIVE_STORED));
+    }
+
+    #[test]
+    fn a_charged_energizers_buffer_rides_on_its_item_like_a_storage_blocks_amount() {
+        // The energizer's 1,000 FE buffer is a bounded store like a storage block's
+        // amount: a mid-charge rides on the item, a full one names the whole buffer,
+        // an empty one carries nothing (the drop is the plain item), and a payload a
+        // player doctored past the buffer is clamped on placement.
+        assert_eq!(energizer_carried(740), Some(740));
+        assert_eq!(energizer_carried(ENERGIZER_BUFFER), Some(ENERGIZER_BUFFER));
+        assert_eq!(energizer_carried(0), None);
+        assert_eq!(energizer_restored(740), 740);
+        assert_eq!(energizer_restored(0), 0);
+        assert_eq!(energizer_restored(999_999), ENERGIZER_BUFFER);
     }
 
     #[test]

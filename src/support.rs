@@ -75,14 +75,15 @@ pub(crate) fn register(registrar: &mut dyn Registrar, _cx: &RegistrationContext)
     registrar
         .block_entity_part(&kind, NodePart)
         .expect("one Part per block-entity type");
-    // Every block's own item, for the drop hook, and — for the 30 storage blocks — the Part
-    // that gives a placed block the amount its item carried. (The energizer's buffer is not
-    // carried; its only state is its own tick's.)
+    // Every block's own item, for the drop hook, and the Part that gives a placed block the
+    // amount its item carried: the 30 storage blocks' amount, and the energizer's buffer.
     for id in &ids {
         let item = registrar.item_key(id);
         remember_item(id, item);
-        if matches!(Node::from_block(id), Some(Node::Storage(_))) {
-            registrar.item_part(item, StorageItem);
+        match Node::from_block(id) {
+            Some(Node::Storage(_)) => registrar.item_part(item, StorageItem),
+            Some(Node::Energizer) => registrar.item_part(item, EnergizerItem),
+            _ => {}
         }
     }
     // The energizer's menu: the mod's only menu (upstream's
@@ -132,12 +133,23 @@ fn save_amount(amount: u64) -> Compound {
 /// Any integer tag counts, as vanilla's `NbtUtils.getLong` accepts every numeric type: a
 /// payload written by hand in SNBT may name an `Int` or a `Byte`, not only our own `Long`.
 fn saved_amount(payload: &Compound) -> u64 {
-    match lookup(payload, AMOUNT_KEY) {
-        Some(Tag::Long(value)) => u64::try_from(*value).unwrap_or(0),
-        Some(Tag::Int(value)) => u64::try_from(*value).unwrap_or(0),
-        Some(Tag::Byte(value)) => u64::try_from(*value).unwrap_or(0),
-        _ => 0,
+    saved_value(payload, AMOUNT_KEY).unwrap_or(0)
+}
+
+/// An integer tag's non-negative value, whatever integer type it is.
+fn saved_value(payload: &Compound, key: &str) -> Option<u64> {
+    match lookup(payload, key) {
+        Some(Tag::Long(value)) => u64::try_from(*value).ok(),
+        Some(Tag::Int(value)) => u64::try_from(*value).ok(),
+        Some(Tag::Byte(value)) => u64::try_from(*value).ok(),
+        _ => None,
     }
+}
+
+/// The buffer an energizer's saved payload holds. A payload that never ran a tick holds a
+/// freshly placed energizer's full buffer, which is what [`load_energizer`] answers too.
+fn saved_buffer(payload: &Compound) -> u64 {
+    saved_value(payload, BUFFER_KEY).unwrap_or(runtime::ENERGIZER_BUFFER)
 }
 
 /// A compound from string keys: the API's `Tag::compound` is the only route to one without
@@ -169,12 +181,13 @@ fn save_energizer(energizer: &Energizer) -> Compound {
 }
 
 /// The energizer an entity's payload describes; a fresh one when it has none.
+///
+/// The buffer is read through [`saved_buffer`], the same reader as the info line and the
+/// placement Part: an `Int` or `Byte` payload a player may write restores as it was
+/// placed instead of being reset to the default 1,000 by the first tick.
 fn load_energizer(payload: &Compound) -> Energizer {
-    let Some(Tag::Long(buffer)) = lookup(payload, BUFFER_KEY) else {
-        return Energizer::new();
-    };
     let active = matches!(lookup(payload, ACTIVE_KEY), Some(Tag::Byte(1)));
-    Energizer::with_state(u64::try_from(*buffer).unwrap_or(0), active)
+    Energizer::with_state(saved_buffer(payload), active)
 }
 
 // --- the storage disk's component -----------------------------------------
@@ -251,21 +264,18 @@ fn payload_of(stack: &ItemStack) -> Option<Compound> {
     stack.get(&BlockEntityData)
 }
 
-/// The `minecraft:block_entity_data` patch a broken storage block's own item carries: the
-/// amount it held, tagged with the block entity type's id (the engine loads a payload only
-/// when its `id` names the block entity it is placed as).
+/// The `minecraft:block_entity_data` patch a broken block's own item carries: `key`'s
+/// amount, tagged with the block entity type's id (the engine loads a payload only when its
+/// `id` names the block entity it is placed as).
 ///
-/// **Only the amount.** The engine spills a container's stacks as their own item entities
-/// when the block is removed, so a payload that also carried `Items` would put every stack in
-/// the world twice (HANDOVER §9m). These blocks declare no container, and the payload is built
-/// fresh from the amount, so nothing else rides on the drop.
-fn carried_patch(amount: u64) -> Compound {
+/// **Only that one value.** The engine spills a container's stacks as their own item
+/// entities when the block is removed, so a payload that also carried `Items` would put every
+/// stack in the world twice (HANDOVER §9m). These blocks declare no container, and the payload
+/// is built fresh from the amount, so nothing else rides on the drop.
+fn carried_patch(key: &'static str, amount: u64) -> Compound {
     let payload = compound([
         ("id", Tag::String(BE_TYPE.into())),
-        (
-            AMOUNT_KEY,
-            Tag::Long(i64::try_from(amount).unwrap_or(i64::MAX)),
-        ),
+        (key, Tag::Long(i64::try_from(amount).unwrap_or(i64::MAX))),
     ]);
     compound([(BLOCK_ENTITY_DATA, Tag::Compound(payload))])
 }
@@ -332,9 +342,55 @@ impl ItemPart for StorageItem {
     }
 }
 
-/// `block_drops`: a broken storage block's own item carries the amount the block held, so
-/// placing the item gives the block that amount back (upstream's
-/// `AbstractStorageContainerBlockItem`).
+/// The item half of the Network Energizer: a placed energizer takes the buffer its item
+/// carried, clamped to the 1,000 FE buffer. The same Part route and the same reason as
+/// [`StorageItem`] — the engine's placement path cannot merge a mod block entity's payload.
+pub(crate) struct EnergizerItem;
+
+#[mod_api::horizon_part]
+impl ItemPart for EnergizerItem {
+    fn on_block_placed_by(&self, host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>) {
+        let Some(payload) = payload_of(event.stack) else {
+            return;
+        };
+        let Some(asked) = saved_value(&payload, BUFFER_KEY) else {
+            return;
+        };
+        if node_at(host, event.pos) != Some(Node::Energizer) {
+            return;
+        }
+        let wanted = runtime::energizer_restored(asked);
+        let Some(level) = host.level(host.dimension()) else {
+            return;
+        };
+        let Some(entity) = host.block_entity(level, event.pos) else {
+            return;
+        };
+        let current = entity
+            .data(host)
+            .map(|saved| saved_buffer(&saved))
+            .unwrap_or(runtime::ENERGIZER_BUFFER);
+        if current == wanted {
+            return;
+        }
+        // The buffer alone: `Active` is the tick's own derived property, recomputed on the
+        // next tick.
+        let _ = entity.merge_data(host, save_buffer(wanted));
+    }
+}
+
+/// The energizer payload a placement merges: the buffer alone.
+fn save_buffer(buffer: u64) -> Compound {
+    compound([(
+        BUFFER_KEY,
+        Tag::Long(i64::try_from(buffer).unwrap_or(i64::MAX)),
+    )])
+}
+
+/// `block_drops`: a broken storage block's own item carries the amount the block held, and a
+/// broken Network Energizer's carries its buffer, so placing the item gives the block that
+/// amount back (upstream's `AbstractStorageContainerBlockItem` for the storage blocks; the
+/// energizer's buffer is the port's storage-form symmetry, recorded in `notes.md`).
 ///
 /// The event is built before the removal, so `level.block_entity_data` is the block entity's
 /// snapshot with the amount still in it (HANDOVER §9m), and the payload is rebuilt from the
@@ -343,23 +399,34 @@ pub(crate) fn on_block_drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<
     let Some(block) = level.state_block(event.state) else {
         return Flow::Continue;
     };
-    let Some((variant, IdKind::Block)) = Variant::from_id(block) else {
-        return Flow::Continue;
-    };
     let Some(entity) = event.block_entity else {
         return Flow::Continue;
     };
-    let amount = level
-        .block_entity_data(entity)
-        .map(|payload| saved_amount(&payload))
-        .unwrap_or(0);
-    let Some(amount) = runtime::carried(variant.capacity(), amount) else {
-        return Flow::Continue;
+    let payload = level.block_entity_data(entity);
+    let patch = if block == ENERGIZER_BLOCK {
+        // The buffer is the energizer's storage, and a payload that never ticked holds a
+        // fresh energizer's full buffer.
+        let buffer = payload
+            .as_ref()
+            .map(saved_buffer)
+            .unwrap_or(runtime::ENERGIZER_BUFFER);
+        let Some(buffer) = runtime::energizer_carried(buffer) else {
+            return Flow::Continue;
+        };
+        carried_patch(BUFFER_KEY, buffer)
+    } else {
+        let Some((variant, IdKind::Block)) = Variant::from_id(block) else {
+            return Flow::Continue;
+        };
+        let amount = payload.as_ref().map(saved_amount).unwrap_or(0);
+        let Some(amount) = runtime::carried(variant.capacity(), amount) else {
+            return Flow::Continue;
+        };
+        carried_patch(AMOUNT_KEY, amount)
     };
     let Some(item) = item_of(block) else {
         return Flow::Continue;
     };
-    let patch = carried_patch(amount);
     for drop in event.drops.iter_mut() {
         if drop.stack.item() == item {
             let _ = drop.stack.apply_components(&patch);
@@ -513,7 +580,13 @@ const ENERGY_COLOR: u32 = 0xFF5AD35A;
 /// `getCapacity`'s own comment says it is because it cannot find the disks' capacity; this
 /// port can, so the bar is a gauge). A capacity below the amount shown is raised to it, so
 /// a network powered by the buffer alone still draws a full bar.
-fn menu_readout(energizer: &Energizer, found: &[Found]) -> Vec<i32> {
+fn menu_readout(energizer: &Energizer, found: &[Found], online: bool) -> Vec<i32> {
+    if !online {
+        // Upstream's network node is inactive without a controller, and its menu
+        // getters answer 0 then: the buffer is a kick-start for an online network,
+        // not a readout on a dead one.
+        return runtime::menu_slots(0, 0);
+    }
     let holdings: Vec<Holding> = found.iter().map(|entry| entry.holding()).collect();
     let energy = runtime::totals(&holdings)[Family::Energy.index()];
     let stored = if energy.stored > 0 {
@@ -555,9 +628,6 @@ impl BlockEntityPart for NodePart {
         }
         let pos = event.pos;
         let mut energizer = load_energizer(&event.entity.nbt);
-        // The state the block showed before this tick, so the property is written when it
-        // changes (a write every tick would be noise).
-        let was_active = energizer.active();
         let net = network_at(host, pos);
         let online = net.online();
         let usage = if online { net.usage() } else { 0 };
@@ -573,16 +643,15 @@ impl BlockEntityPart for NodePart {
         }
         // The state is the payload's, so it survives a save and a reload.
         event.entity.nbt = save_energizer(&energizer);
-        if was_active != energizer.active() || !online {
-            host.set_block_property(
-                pos,
-                "active",
-                if energizer.active() && online {
-                    "true"
-                } else {
-                    "false"
-                },
-            );
+        // The property is the block's own state, read back and written only when it
+        // differs: a payload that still remembers "active" from before an offline break
+        // must not keep the block inactive after the controller returns.
+        let wanted = runtime::active_property(energizer.active(), online);
+        let shown = host
+            .level(host.dimension())
+            .and_then(|level| level.block_property(host, pos, "active"));
+        if runtime::property_stale(shown.as_deref(), wanted) {
+            host.set_block_property(pos, "active", wanted);
         }
         // The menu's readout, as the tick left it: the network's stored energy and the
         // capacity it is measured against. Upstream's `getStored` falls back to the
@@ -590,7 +659,7 @@ impl BlockEntityPart for NodePart {
         // capacity is the network's real one (upstream passes the stored amount, which is
         // the defect this port fixes). Written only when it changed: a write marks the
         // block entity changed, and a readout that did not move is not a change.
-        let readout = menu_readout(&energizer, &found);
+        let readout = menu_readout(&energizer, &found, online);
         if event.entity.data != readout {
             event.entity.data = readout;
         }
@@ -1009,6 +1078,18 @@ mod tests {
     }
 
     #[test]
+    fn an_offline_energizer_menu_reads_nothing_even_with_a_charged_buffer() {
+        // Upstream's network node is inactive without a controller, and its menu
+        // getters answer 0 then: the buffer is a kick-start for an online network,
+        // not a readout on a dead one.
+        let charged = Energizer::with_state(1_000, false);
+        assert_eq!(
+            menu_readout(&charged, &[], false),
+            vec![0; runtime::MENU_SLOTS]
+        );
+    }
+
+    #[test]
     fn a_block_amount_round_trips_through_its_payload() {
         assert_eq!(saved_amount(&save_amount(5_000)), 5_000);
         assert_eq!(saved_amount(&save_amount(0)), 0);
@@ -1030,8 +1111,21 @@ mod tests {
     }
 
     #[test]
+    fn an_energizer_reads_its_buffer_from_every_integer_tag_a_payload_may_carry() {
+        // Placement accepts Long/Int/Byte (`saved_value` in `EnergizerItem`), so the
+        // tick's own load must read the same types: an Int 500 that places as 500 may
+        // not be reset to the default 1,000 by the first tick.
+        let loaded = |tag: Tag| load_energizer(&compound([(BUFFER_KEY, tag)])).buffer();
+        assert_eq!(loaded(Tag::Long(500)), 500);
+        assert_eq!(loaded(Tag::Int(500)), 500);
+        assert_eq!(loaded(Tag::Byte(64)), 64);
+        // No readable buffer is a fresh energizer, as before.
+        assert_eq!(loaded(Tag::Long(-5)), runtime::ENERGIZER_BUFFER);
+    }
+
+    #[test]
     fn a_carried_payload_names_the_block_entity_type_and_the_amount_only() {
-        let patch = carried_patch(5_000);
+        let patch = carried_patch(AMOUNT_KEY, 5_000);
         // The drop carries vanilla's `minecraft:block_entity_data`, tagged with our type id.
         let Some(Tag::Compound(payload)) = lookup(&patch, BLOCK_ENTITY_DATA) else {
             panic!("the patch is the block entity data component: {patch:?}");
@@ -1045,6 +1139,29 @@ mod tests {
         // The engine spills a container's stacks itself, so a payload must carry no `Items`
         // (HANDOVER §9m): this block has none, and the fresh payload proves it.
         assert!(lookup(payload, "Items").is_none());
+    }
+
+    #[test]
+    fn an_energizer_payload_carries_the_buffer_and_reads_it_back() {
+        let patch = carried_patch(BUFFER_KEY, 740);
+        let Some(Tag::Compound(payload)) = lookup(&patch, BLOCK_ENTITY_DATA) else {
+            panic!("the patch is the block entity data component: {patch:?}");
+        };
+        assert_eq!(saved_buffer(payload), 740);
+        assert_eq!(lookup(payload, "id"), Some(&Tag::String(BE_TYPE.into())));
+        assert!(lookup(payload, "Items").is_none());
+        // A payload that never ran a tick holds a fresh energizer's full buffer, and a
+        // doctored one is read as its integer tag says (clamped later, at placement).
+        assert_eq!(saved_buffer(&Compound::new()), runtime::ENERGIZER_BUFFER);
+        assert_eq!(
+            saved_buffer(&compound([(BUFFER_KEY, Tag::Int(1_500))])),
+            1_500
+        );
+        assert_eq!(
+            saved_buffer(&compound([(BUFFER_KEY, Tag::Long(-5))])),
+            runtime::ENERGIZER_BUFFER,
+            "a negative buffer is no buffer: the fresh default stands"
+        );
     }
 
     #[test]

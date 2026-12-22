@@ -146,3 +146,85 @@ mod declarations {
         }
     }
 }
+
+/// The recipe family this package carries, and the one jar recipe this pin cannot load.
+///
+/// `tools/carry.py` converts the jar's recipes to the 26.3 dialect and drops one it cannot
+/// make load: `part/64b_source_storage_part.json` names `ars_nouveau:magebloom_fiber`, and
+/// Ars Nouveau is not ported. A carried recipe is dead data unless the game crafts it
+/// (`tools/recipe_check.py` does that in game); this test is the static half, so a tree
+/// regenerated without a recipe fails here instead of shipping silently.
+#[cfg(test)]
+mod recipes {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// The jar ships 109 recipes; one cannot load at this pin (see the module doc).
+    const CARRIED: usize = 108;
+
+    fn recipe_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("data/refinedtypes/recipe")
+    }
+
+    /// `fs::read_dir` with the failure that names the directory.
+    fn read_dir(dir: &Path) -> fs::ReadDir {
+        match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => panic!("cannot read {}: {e}", dir.display()),
+        }
+    }
+
+    /// Every `.json` under the recipe root, in a stable order.
+    fn recipe_files(root: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(dir) = todo.pop() {
+            for entry in read_dir(&dir) {
+                let path = entry.expect("a recipe entry").path();
+                if path.is_dir() {
+                    todo.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "json") {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn the_recipe_table_is_complete() {
+        let files = recipe_files(&recipe_root());
+        let names: Vec<_> = files.iter().map(|path| path.file_name()).collect();
+        assert_eq!(
+            files.len(),
+            CARRIED,
+            "carried recipes (the jar has 109; 64b_source_storage_part cannot load without \
+             Ars Nouveau): {names:?}"
+        );
+    }
+
+    #[test]
+    fn the_energizer_recipe_is_the_jars() {
+        let path = recipe_root().join("network_energizer.json");
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => panic!("cannot read {}: {e}", path.display()),
+        };
+        let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        // The jar: shaped CCC/CIC/CCC, eight copper blocks around one interface,
+        // one energizer out.
+        for want in [
+            r#""type":"minecraft:crafting_shaped""#,
+            r#""pattern":["CCC","CIC","CCC"]"#,
+            r#""C":"minecraft:copper_block""#,
+            r#""I":"refinedstorage:interface""#,
+            r#""result":{"id":"refinedtypes:network_energizer"}"#,
+        ] {
+            assert!(
+                flat.contains(want),
+                "network_energizer.json does not carry {want}: {flat}"
+            );
+        }
+    }
+}
